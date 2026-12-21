@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Bluetooth DS4 headset experiment. Protocol reference: github.com/nefarius/DS4AudioStreamer"""
+
+import ctypes as c
+import io, math, shutil, fcntl
+import os, sys, time, struct, select, subprocess, zlib, signal, argparse
+from pathlib import Path
+
+
+class Codec(c.Structure):
+    _fields_ = (
+        [("flags", c.c_ulong)]
+        + [
+            (n, c.c_uint8)
+            for n in "frequency blocks subbands mode allocation bitpool endian".split()
+        ]
+        + [("priv", c.c_void_p), ("base", c.c_void_p)]
+    )
+
+
+def encode():
+    lib = c.CDLL("libsbc.so.1")
+    lib.sbc_init.argtypes = [c.POINTER(Codec), c.c_ulong]
+    lib.sbc_encode.argtypes = [
+        c.POINTER(Codec),
+        c.c_void_p,
+        c.c_size_t,
+        c.c_void_p,
+        c.c_size_t,
+        c.POINTER(c.c_ssize_t),
+    ]
+    lib.sbc_encode.restype = c.c_ssize_t
+    lib.sbc_finish.argtypes = [c.POINTER(Codec)]
+    lib.sbc_finish.restype = None
+    s = Codec()
+    ptr = c.byref(s)
+    if lib.sbc_init(ptr, 0):
+        raise RuntimeError("SBC initialization failed")
+    s.frequency, s.blocks, s.subbands, s.mode, s.allocation, s.bitpool = (
+        1,
+        3,
+        1,
+        3,
+        1,
+        48,
+    )
+    buf = c.create_string_buffer(109)
+    length = c.c_ssize_t()
+
+    def packet(pcm, seq):
+        data = bytearray(462)
+        struct.pack_into("<BBBHB", data, 0, 0x17, 0x40, 0xA2, seq & 65535, 0x24)
+        for i in range(4):
+            chunk = pcm[i * 512 : (i + 1) * 512]
+            used = lib.sbc_encode(ptr, chunk, 512, buf, 109, c.byref(length))
+            if used != 512 or length.value != 109:
+                raise RuntimeError("Unexpected SBC length")
+            data[6 + i * 109 : 6 + (i + 1) * 109] = buf.raw
+        return seal(data)
+
+    return packet, lambda: lib.sbc_finish(ptr)
+
+
+def seal(data):
+    struct.pack_into("<I", data, len(data) - 4, zlib.crc32(b"\xa2" + data[:-4]))
+    return data
+
+
+def status(fd, wait=1):
+    b = None
+    for _ in range(256):
+        if not select.select([fd], [], [], wait if b is None else 0)[0]:
+            break
+        b = os.read(fd, 128)
+        if len(b) != 78 or b[0] != 17:
+            raise SystemExit("Lost DS4 Bluetooth reports")
+    if b is not None and not b[32] & 32:
+        raise SystemExit("Headphones not detected")
+    return b
+
+
+def send(fd, data):
+    if os.write(fd, data) != len(data):
+        raise RuntimeError("Short HID write")
+
+
+def pactl(*args):
+    return subprocess.check_output(["pactl", *args], text=True).strip()
+
+
+def stereo():
+    # 6 s of native 32 kHz stereo. No external decoder required.
+    buf = io.BytesIO()
+    for channel in (0, 1, 2) * 2:
+        for i in range(32000):
+            t = i / 32000
+            v = int(
+                1700
+                * math.sin(2 * math.pi * 440 * t)
+                * max(0, min(1, t * 40, (0.68 - t) * 40))
+            )
+            buf.write(
+                struct.pack("<hh", v if channel != 1 else 0, v if channel != 0 else 0)
+            )
+    buf.seek(0)
+    return buf
+
+
+def devices(root=Path("/sys/class/hidraw")):
+    for p in sorted(root.glob("hidraw*")):
+        try:
+            u = dict(
+                line.split("=", 1)
+                for line in (p / "device/uevent").read_text().splitlines()
+                if "=" in line
+            )
+        except FileNotFoundError:
+            continue
+        if u.get("HID_ID", "").upper() in (
+            "0005:0000054C:000005C4",
+            "0005:0000054C:000009CC",
+        ):
+            yield "/dev/" + p.name, u.get("HID_UNIQ", "").lower()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "mode",
+        nargs="?",
+        default="sink",
+        choices=["test", "sink", "status", "offline", "list"],
+    )
+    parser.add_argument("--volume", type=int, default=50)
+    parser.add_argument("--mac", help="choose a paired DS4 by Bluetooth address")
+    args = parser.parse_args()
+    if args.mode == "list":
+        for name, mac in devices():
+            print(name, mac)
+        return
+    if args.mode == "sink":
+        for tool in ("pactl", "parec"):
+            if not shutil.which(tool):
+                parser.error("Missing " + tool + " (PulseAudio utilities)")
+    if not 0 <= args.volume <= 65:
+        parser.error("volume range 0 to 65")
+    packet, finish = encode()
+    fd = module = proc = None
+    streaming = False
+    try:
+        if args.mode != "offline":
+            paths = [
+                path
+                for path, mac in devices()
+                if not args.mac or mac == args.mac.lower()
+            ]
+            if not paths:
+                raise SystemExit("Connect a compatible DS4 by Bluetooth first")
+            if len(paths) > 1:
+                raise SystemExit(
+                    "Multiple DS4s. Run list, then select one with --mac ADDRESS"
+                )
+            fd = os.open(paths[0], os.O_RDWR)
+            if args.mode != "status":
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if status(fd) is None:
+                poll = bytearray(78)
+                poll[:2] = bytes([17, 196])
+                send(fd, seal(poll))
+                if status(fd) is None:
+                    raise SystemExit("No Bluetooth reports. Reconnect with PS.")
+            print("Headphone plug detected", flush=True)
+            if args.mode == "status":
+                return
+        if args.mode == "sink":
+            if "ds4_headset" in pactl("list", "short", "sinks"):
+                raise SystemExit("Sink already exists")
+            module = pactl(
+                "load-module",
+                "module-null-sink",
+                "sink_name=ds4_headset",
+                "sink_properties=device.description=DS4_Headphones",
+                "rate=32000",
+                "channels=2",
+            )
+            cmd = [
+                "parec",
+                "--device=ds4_headset.monitor",
+                "--format=s16le",
+                "--rate=32000",
+                "--channels=2",
+                "--latency-msec=32",
+            ]
+            print("Route an app to DS4_Headphones. Ctrl+C stops playback.", flush=True)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            source = proc.stdout
+        else:
+            source = stereo()
+        if fd is not None:
+            ctrl = bytearray(78)
+            ctrl[:4] = bytes([17, 200, 162, 48])
+            ctrl[21:23] = bytes([args.volume] * 2)
+            streaming = True
+            send(fd, seal(ctrl))
+            poll = bytearray(78)
+            poll[:2] = bytes([17, 200])
+            seal(poll)
+        count = 0
+        target = None
+        while True:
+            pcm = source.read(2048)
+            if not pcm:
+                break
+            pcm = pcm.ljust(2048, b"\0")
+            if args.mode == "sink":
+                samples = memoryview(bytearray(pcm)).cast("h")
+                for i, v in enumerate(samples):
+                    samples[i] = int(v * 0.15)
+                pcm = samples.tobytes()
+            data = packet(pcm, count * 4)
+            if fd is not None:
+                if count % 8 == 0:
+                    status(fd, 0)
+                now = time.monotonic()
+                if target is None or now - target > 0.05:
+                    target = now + (0.024 if args.mode == "sink" else 0)
+                time.sleep(max(0, target - now))
+                send(fd, data)
+                send(fd, poll)
+                target += 0.016
+            count += 1
+        if proc:
+            raise SystemExit("Audio source stopped")
+        print(count, "packets", count * 4, "SBC frames")
+    finally:
+        if proc and proc.poll() is None:
+            proc.terminate()
+            proc.wait()
+        if fd is not None:
+            if streaming:
+                poll = bytearray(78)
+                poll[:2] = bytes([17, 196])
+                try:
+                    send(fd, seal(poll))
+                except OSError:
+                    pass
+            os.close(fd)
+        finish()
+        if module:
+            pactl("unload-module", module)
+
+
+if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, signal.default_int_handler)
+    try:
+        main()
+    except KeyboardInterrupt:
+        pass
+    except PermissionError:
+        sys.exit("Access denied. Check the DS4 hidraw device ACL.")
+    except BlockingIOError:
+        sys.exit("DS4 is already in use.")
+    except (OSError, subprocess.CalledProcessError) as err:
+        sys.exit(str(err))

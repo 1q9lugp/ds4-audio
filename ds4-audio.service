@@ -1,0 +1,14 @@
+[Unit]
+Description=DualShock 4 Bluetooth headphones
+After=pipewire-pulse.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=%h/.local/bin/ds4-audio sink --volume 50
+Restart=on-failure
+RestartSec=5s
+KillSignal=SIGINT
+TimeoutStopSec=5s
+
+[Install]
+WantedBy=default.target
