@@ -1,10 +1,10 @@
 [Unit]
-Description=DualShock 4 Bluetooth headphones
+Description=DualShock 4 headphones
 After=pipewire-pulse.service
 StartLimitIntervalSec=0
 
 [Service]
-ExecStart=%h/.local/bin/ds4-audio sink --volume 50
+ExecStart=%h/.local/bin/ds4-audio auto --volume 50
 Restart=on-failure
 RestartSec=5s
 KillSignal=SIGINT

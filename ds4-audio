@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Bluetooth DS4 headset experiment. Protocol reference: github.com/nefarius/DS4AudioStreamer"""
+"""DualShock 4 headphone jack audio for Linux. Protocol reference: github.com/nefarius/DS4AudioStreamer"""
 
 import ctypes as c
-import io, math, shutil, fcntl
+import io, json, math, shutil, fcntl, termios
 import os, sys, time, struct, select, subprocess, zlib, signal, argparse
 from pathlib import Path
 
@@ -66,17 +66,64 @@ def seal(data):
     return data
 
 
-def status(fd, wait=1):
+PACKET = 2048  # 16 ms of 32 kHz s16le stereo
+MAX_BACKLOG = 6 * PACKET
+
+
+def status(fd, wait=1, strict=True):
+    """Newest full input report, or None. Raises when headphones are out if strict."""
     b = None
     for _ in range(256):
         if not select.select([fd], [], [], wait if b is None else 0)[0]:
             break
-        b = os.read(fd, 128)
-        if len(b) != 78 or b[0] != 17:
+        report = os.read(fd, 128)
+        if not report:
             raise SystemExit("Lost DS4 Bluetooth reports")
-    if b is not None and not b[32] & 32:
+        if len(report) == 78 and report[0] == 17:
+            b = report
+    if strict and b is not None and not b[32] & 32:
         raise SystemExit("Headphones not detected")
     return b
+
+
+def usb_headphones(path):
+    """True or False for the jack state over USB, None if it cannot be read."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if select.select([fd], [], [], 1)[0]:
+            b = os.read(fd, 128)
+            if len(b) == 64 and b[0] == 1:
+                return bool(b[30] & 32)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return None
+
+
+def read_packet(source):
+    """Read one whole packet from an unbuffered stream. Short only at the end."""
+    data = b""
+    while len(data) < PACKET:
+        chunk = source.read(PACKET - len(data))
+        if not chunk:
+            break
+        data += chunk
+    return data
+
+
+def drop_backlog(source):
+    """After a stall, skip stale audio so the delay does not become permanent."""
+    pending = struct.unpack("i", fcntl.ioctl(source, termios.FIONREAD, b"\0" * 4))[0]
+    if pending <= MAX_BACKLOG:
+        return 0
+    drop = pending // PACKET - 2
+    for _ in range(drop):
+        read_packet(source)
+    return drop
 
 
 def send(fd, data):
@@ -106,7 +153,8 @@ def stereo():
     return buf
 
 
-def devices(root=Path("/sys/class/hidraw")):
+def devices(root=Path("/sys/class/hidraw"), bus="0005"):
+    """Yield (path, MAC, product) of DS4s on Bluetooth (0005) or USB (0003)."""
     for p in sorted(root.glob("hidraw*")):
         try:
             u = dict(
@@ -114,13 +162,99 @@ def devices(root=Path("/sys/class/hidraw")):
                 for line in (p / "device/uevent").read_text().splitlines()
                 if "=" in line
             )
-        except FileNotFoundError:
+        except OSError:
             continue
-        if u.get("HID_ID", "").upper() in (
-            "0005:0000054C:000005C4",
-            "0005:0000054C:000009CC",
-        ):
-            yield "/dev/" + p.name, u.get("HID_UNIQ", "").lower()
+        ident = u.get("HID_ID", "").upper()
+        if ident in (bus + ":0000054C:000005C4", bus + ":0000054C:000009CC"):
+            yield "/dev/" + p.name, u.get("HID_UNIQ", "").lower(), ident[-4:]
+
+
+def usb_sink():
+    """Name of the native sound card sink of a second-generation DS4 on USB."""
+    try:
+        sinks = json.loads(pactl("-f", "json", "list", "sinks"))
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        return None
+    for sink in sinks:
+        props = sink.get("properties", {})
+        vendor = props.get("device.vendor.id", "").lower().replace("0x", "")
+        product = props.get("device.product.id", "").lower().replace("0x", "")
+        if vendor == "054c" and product == "09cc":
+            return sink["name"]
+    return None
+
+
+def usb_advice(mac=None):
+    """Explain what a cabled DS4 can do, or None if there is none on USB."""
+    for path, address, product in devices(bus="0003"):
+        if mac and address != mac.lower():
+            continue
+        if product == "09CC":
+            sink = usb_sink()
+            if sink:
+                return "DS4 v2 on USB is a sound card. Use the sink " + sink
+            return (
+                "DS4 v2 is on USB but its sound card has no sink. "
+                "Check the card profile and any WirePlumber rule disabling ALSA cards"
+            )
+        jack = {True: "in", False: "not in", None: "unknown"}[usb_headphones(path)]
+        return (
+            "DS4 v1 is on USB (headphones " + jack + "). This model has no audio over "
+            "the cable. Unplug it, press PS to connect by Bluetooth, then plug the "
+            "cable back in if you want to charge"
+        )
+    return None
+
+
+def take_lock():
+    """Only one process may own the sink. Held until exit."""
+    base = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+    path = os.path.join(base, "ds4-audio-%d.lock" % os.getuid())
+    lock = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        raise SystemExit("ds4-audio is already running")
+    return lock
+
+
+def remove_stale_sinks():
+    # We hold the lock, so any sink with our name was left by a killed run.
+    for line in pactl("list", "short", "modules").splitlines():
+        fields = line.split("\t")
+        if len(fields) > 2 and "sink_name=ds4_headset" in fields[2].split():
+            pactl("unload-module", fields[0])
+
+
+def auto(args):
+    """Wait for a DS4 with headphones, play until it goes away, repeat."""
+    last = native = None
+
+    def say(text):
+        nonlocal last
+        if text != last:
+            print(text, flush=True)
+            last = text
+
+    while True:
+        advice = None
+        try:
+            if any(not args.mac or m == args.mac.lower() for _, m, _ in devices()):
+                play(args, "sink")
+            else:
+                advice = usb_advice(args.mac)
+                sink = usb_sink() if advice else None
+                if sink and sink != native and not args.no_default:
+                    pactl("set-default-sink", sink)
+                native = sink
+                say(advice or "Waiting for a DS4 by Bluetooth")
+        except PermissionError:
+            say("Access denied. Check the DS4 hidraw device ACL.")
+        except BlockingIOError:
+            say("DS4 is already in use.")
+        except (SystemExit, OSError, RuntimeError, subprocess.CalledProcessError) as err:
+            say("Waiting: " + str(err))
+        time.sleep(2)
 
 
 def main():
@@ -129,39 +263,62 @@ def main():
         "mode",
         nargs="?",
         default="sink",
-        choices=["test", "sink", "status", "offline", "list"],
+        choices=["auto", "test", "sink", "status", "offline", "list"],
     )
-    parser.add_argument("--volume", type=int, default=50)
+    parser.add_argument("--volume", type=int, default=50, help="headphone amp, 0 to 65")
+    parser.add_argument(
+        "--gain", type=int, default=100, help="digital level in percent, 1 to 100"
+    )
     parser.add_argument("--mac", help="choose a paired DS4 by Bluetooth address")
+    parser.add_argument(
+        "--no-default",
+        action="store_true",
+        help="auto mode: do not make the headset the default output",
+    )
     args = parser.parse_args()
     if args.mode == "list":
-        for name, mac in devices():
+        for name, mac, _ in devices():
             print(name, mac)
+        for name, mac, _ in devices(bus="0003"):
+            print(name, mac, "(USB)", file=sys.stderr)
         return
-    if args.mode == "sink":
+    if args.mode in ("sink", "auto"):
         for tool in ("pactl", "parec"):
             if not shutil.which(tool):
                 parser.error("Missing " + tool + " (PulseAudio utilities)")
     if not 0 <= args.volume <= 65:
         parser.error("volume range 0 to 65")
+    if not 1 <= args.gain <= 100:
+        parser.error("gain range 1 to 100")
+    if args.mode in ("sink", "auto"):
+        take_lock()
+    if args.mode == "auto":
+        auto(args)
+    else:
+        play(args, args.mode)
+
+
+def play(args, mode):
     packet, finish = encode()
     fd = module = proc = None
     streaming = False
     try:
-        if args.mode != "offline":
+        if mode != "offline":
             paths = [
                 path
-                for path, mac in devices()
+                for path, mac, _ in devices()
                 if not args.mac or mac == args.mac.lower()
             ]
             if not paths:
-                raise SystemExit("Connect a compatible DS4 by Bluetooth first")
+                raise SystemExit(
+                    usb_advice(args.mac) or "Connect a compatible DS4 by Bluetooth first"
+                )
             if len(paths) > 1:
                 raise SystemExit(
                     "Multiple DS4s. Run list, then select one with --mac ADDRESS"
                 )
             fd = os.open(paths[0], os.O_RDWR)
-            if args.mode != "status":
+            if mode != "status":
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             if status(fd) is None:
                 poll = bytearray(78)
@@ -170,11 +327,10 @@ def main():
                 if status(fd) is None:
                     raise SystemExit("No Bluetooth reports. Reconnect with PS.")
             print("Headphone plug detected", flush=True)
-            if args.mode == "status":
+            if mode == "status":
                 return
-        if args.mode == "sink":
-            if "ds4_headset" in pactl("list", "short", "sinks"):
-                raise SystemExit("Sink already exists")
+        if mode == "sink":
+            remove_stale_sinks()
             module = pactl(
                 "load-module",
                 "module-null-sink",
@@ -183,6 +339,8 @@ def main():
                 "rate=32000",
                 "channels=2",
             )
+            if args.mode == "auto" and not args.no_default:
+                pactl("set-default-sink", "ds4_headset")
             cmd = [
                 "parec",
                 "--device=ds4_headset.monitor",
@@ -191,8 +349,8 @@ def main():
                 "--channels=2",
                 "--latency-msec=32",
             ]
-            print("Route an app to DS4_Headphones. Ctrl+C stops playback.", flush=True)
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE)
+            print("Streaming. Apps can play to DS4_Headphones. Ctrl+C stops.", flush=True)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, bufsize=0)
             source = proc.stdout
         else:
             source = stereo()
@@ -205,25 +363,42 @@ def main():
             poll = bytearray(78)
             poll[:2] = bytes([17, 200])
             seal(poll)
-        count = 0
+        count = missing = 0
         target = None
+        gain = args.gain / 100
         while True:
-            pcm = source.read(2048)
+            if proc:
+                dropped = drop_backlog(source)
+                if dropped:
+                    print("Skipped", dropped * 16, "ms of stale audio", flush=True)
+            began = time.monotonic()
+            pcm = read_packet(source)
+            waited = time.monotonic() - began
             if not pcm:
                 break
-            pcm = pcm.ljust(2048, b"\0")
-            if args.mode == "sink":
+            pcm = pcm.ljust(PACKET, b"\0")
+            if mode == "sink":
                 samples = memoryview(bytearray(pcm)).cast("h")
                 for i, v in enumerate(samples):
-                    samples[i] = int(v * 0.15)
+                    samples[i] = int(v * gain)
                 pcm = samples.tobytes()
             data = packet(pcm, count * 4)
             if fd is not None:
                 if count % 8 == 0:
-                    status(fd, 0)
+                    report = status(fd, 0, strict=False)
+                    if report is not None:
+                        missing = 0 if report[32] & 32 else missing + 1
+                    if missing >= 3:  # about 0.4 s, so contact bounce is ignored
+                        raise SystemExit("Headphones unplugged")
                 now = time.monotonic()
+                if target is not None and now - target > 0.008:
+                    print(
+                        "Late packet: %d ms, of which capture %d ms"
+                        % ((now - target) * 1000, waited * 1000),
+                        flush=True,
+                    )
                 if target is None or now - target > 0.05:
-                    target = now + (0.024 if args.mode == "sink" else 0)
+                    target = now + (0.024 if mode == "sink" else 0)
                 time.sleep(max(0, target - now))
                 send(fd, data)
                 send(fd, poll)
@@ -247,7 +422,10 @@ def main():
             os.close(fd)
         finish()
         if module:
-            pactl("unload-module", module)
+            try:
+                pactl("unload-module", module)
+            except (OSError, subprocess.CalledProcessError):
+                pass  # the audio server went away and took the sink with it
 
 
 if __name__ == "__main__":
